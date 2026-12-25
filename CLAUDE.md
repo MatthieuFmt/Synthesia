@@ -44,7 +44,9 @@ src/training-program.js     # réglages du Programme (sans DOM) : budget quotidi
                             # de jour, persistance
 src/song-mode.js            # mode Morceau : piano roll, clavier, sous-mode Travail
 src/song-practice.js        # règles du Travail, sans DOM : passages, accords attendus,
-                            # tempo, maîtrise, persistance des passages
+                            # jugement d'un Test, tempo, maîtrise, persistance.
+                            # Seul un Test (rouleau sans attente) peut valider un
+                            # passage : un tour en Attente finit toujours juste
 src/note-reading-engine.js  # groupes de notes par niveau et par main, clés (sans DOM)
 src/fluency-mode.js         # mode Lecture de notes : une ou deux portées défilantes
                             # en Canvas, trois vitesses

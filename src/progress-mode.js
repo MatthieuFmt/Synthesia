@@ -20,7 +20,7 @@
 import { noteDegreeName, octaveOf } from "./music.js";
 import { exerciseById } from "./exercises/catalog.js";
 import { sharedProgressStore } from "./progress/store.js";
-import { sectionStore } from "./song-practice.js";
+import { isMastered, sectionStore } from "./song-practice.js";
 import {
   completedSessions,
   confusedTargets,
@@ -192,8 +192,20 @@ function runLabel(entry) {
     return `${exercise?.title ?? entry.target.exerciseId}${hand ? ` — ${hand.toLowerCase()}` : ""}`;
   }
   const sectionId = entry.target.sectionId;
-  const passage = sectionId && sectionId !== "whole" ? "passage" : "morceau entier";
-  return `${entry.target.songId ?? "?"} — ${passage}`;
+  const passage =
+    sectionId && sectionId !== "whole"
+      ? sectionStore.get(entry.target.songId, sectionId)?.title ?? "passage"
+      : "morceau entier";
+  const hand = HAND_LABEL[entry.target.hand];
+  return `${entry.target.songId ?? "?"} — ${passage}${hand ? ` — ${hand.toLowerCase()}` : ""}`;
+}
+
+// Un passage a sa propre règle de maîtrise, tenue par `song-practice.js` : cet
+// écran doit dire la même chose que le mode Morceau.
+function isEntryMastered(entry) {
+  const { songId, sectionId, hand } = entry.target;
+  if (!songId) return entry.mastered;
+  return hand === "both" && isMastered(sectionStore.get(songId, sectionId));
 }
 
 function renderRuns(log) {
@@ -221,12 +233,12 @@ function renderRuns(log) {
       el(
         "span",
         "pg-item-value",
-        entry.mastered
+        isEntryMastered(entry)
           ? `maîtrisé${tempo}`
           : `${entry.cleanRuns} exécution${entry.cleanRuns > 1 ? "s" : ""} propre${entry.cleanRuns > 1 ? "s" : ""} sur ${entry.cleanSessionCount} séance${entry.cleanSessionCount > 1 ? "s" : ""}${tempo}`
       )
     );
-    if (entry.mastered) item.dataset.state = "mastered";
+    if (isEntryMastered(entry)) item.dataset.state = "mastered";
     list.appendChild(item);
   }
   box.appendChild(list);
