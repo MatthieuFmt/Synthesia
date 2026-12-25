@@ -545,6 +545,43 @@ body {
 
 .practice-suggest[hidden] { display: none; }
 
+/* Bilan d'un test : posé sur le rouleau, au-dessus du clavier. Il défile en
+   lui-même si l'écran est trop bas pour lui (paysage étroit). */
+.practice-report {
+  position: absolute;
+  top: 12px;
+  left: 50%;
+  transform: translateX(-50%);
+  width: min(460px, calc(100% - 24px));
+  max-height: calc(100% - 24px);
+  overflow-y: auto;
+  padding: 14px 16px;
+  border: 1px solid var(--border);
+  border-left: 4px solid var(--cursor, #ffae57);
+  border-radius: 8px;
+  background: #161b22;
+  color: var(--text);
+}
+
+.practice-report[data-outcome="clean"] { border-left-color: #2ea043; }
+.practice-report p { margin: 0 0 6px; font-size: 14px; }
+.practice-report .practice-report-title { font-size: 17px; font-weight: 600; }
+.practice-report .practice-report-next { color: var(--muted); }
+
+.practice-report-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 10px;
+}
+
+.practice-report .practice-report-primary {
+  background: var(--cursor, #ffae57);
+  border-color: var(--cursor, #ffae57);
+  color: #1b1b1b;
+  font-weight: 600;
+}
+
 /* ---------- Écran d'accueil ---------- */
 /* L'accueil vit dans la même scène que les fonctionnalités : il gère donc son
    propre défilement, la scène restant en overflow: hidden pour le canvas. */

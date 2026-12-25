@@ -22,6 +22,7 @@
 // ============================================================================
 
 import { stepsToRework, validateRepetition } from "./exercises/validate-run.js";
+import { CLEAR_FRACTION } from "./rhythm/timing.js";
 
 // « Les notes à revoir » du bilan d'un passage (plan/06 § 13, étape E) : ce sont
 // les pas les plus souvent ratés, exactement la même question que « les
@@ -60,6 +61,23 @@ export const HELP_AFTER_FAILS = 2;
 // « Passage maîtrisé : plusieurs exécutions propres au tempo cible, sur au
 // moins deux séances distinctes » (plan/06 § 9). Le jour sert de séance : deux
 // réussites le même après-midi ne disent pas qu'un passage est acquis.
+// Une note jouée juste avant que le rouleau n'arrive dessus vaut pour l'accord
+// suivant : anticiper un peu est le geste normal, pas une faute. En temps réel
+// de la main, quel que soit le tempo de travail.
+export const EARLY_NOTE_MS = 300;
+
+// Durée d'un temps retenue pour juger un test, en secondes. La fenêtre de
+// `timing.js` est une fraction de temps : sur un morceau rapide elle tomberait
+// à quelques dizaines de millisecondes, alors qu'on suit ici un rouleau des
+// yeux, sans métronome. Au-delà d'une seconde, elle ne voudrait plus rien dire.
+const MIN_JUDGED_BEAT_SECONDS = 0.6;
+const MAX_JUDGED_BEAT_SECONDS = 1;
+
+// Un passage est propre sans aucune faute. Le morceau entier compte souvent
+// plus de mille notes : exiger zéro faute le rendrait inaccessible, on tolère
+// donc cette part de notes manquées, et autant de notes en trop.
+export const WHOLE_SONG_TOLERANCE = 0.05;
+
 export const MASTERY_MIN_CLEAN_RUNS = 2;
 export const MASTERY_MIN_DAYS = 2;
 
@@ -172,8 +190,60 @@ export function nextGroupIndex(groups, time, epsilon = 1e-3) {
 //               travailler à 60 % laisse mécaniquement plus de millisecondes
 //               réelles — la même exigence musicale à toutes les vitesses.
 // ----------------------------------------------------------------------------
-export function evaluateRun(expected, played, secondsPerBeat) {
-  return validateRepetition(expected, played, secondsPerBeat);
+export function judgedBeatSeconds(bpm) {
+  const beat = bpm > 0 ? 60 / bpm : MIN_JUDGED_BEAT_SECONDS;
+  return Math.min(MAX_JUDGED_BEAT_SECONDS, Math.max(MIN_JUDGED_BEAT_SECONDS, beat));
+}
+
+// Retard maximal d'une note encore acceptée, en secondes du morceau.
+export function judgedWindowSeconds(bpm) {
+  return CLEAR_FRACTION * judgedBeatSeconds(bpm);
+}
+
+// Les deux mains écrivent parfois la même touche au même instant. Un piano ne
+// peut l'enfoncer qu'une fois : la seconde serait toujours comptée manquée.
+export function playableNotes(expected, tolerance = CHORD_TOLERANCE_SECONDS) {
+  const lastTimeByMidi = new Map();
+  return expected.filter((note) => {
+    const last = lastTimeByMidi.get(note.midi);
+    if (last !== undefined && note.time - last <= tolerance) return false;
+    lastTimeByMidi.set(note.midi, note.time);
+    return true;
+  });
+}
+
+export function evaluateRun(expected, played, bpm, { whole = false } = {}) {
+  const notes = playableNotes(expected);
+  const report = validateRepetition(notes, played, judgedBeatSeconds(bpm));
+
+  // Emporté par son élan, on joue souvent le début du passage suivant : ce qui
+  // vient après la dernière note attendue n'est pas une faute de ce passage.
+  const lastTime = notes.length ? notes[notes.length - 1].time : 0;
+  const extras = report.extras.filter((note) => note.time <= lastTime);
+
+  const allowed = whole ? Math.floor(notes.length * WHOLE_SONG_TOLERANCE) : 0;
+  const outcome =
+    notes.length > 0 && report.missed <= allowed && extras.length <= allowed
+      ? "clean"
+      : "flawed";
+  return { ...report, extras, outcome };
+}
+
+// Mesures où il y a eu des fautes, les pires d'abord. Numérotées à partir de 1,
+// comme sur le rouleau. `measures` : débuts de mesure, triés, en secondes.
+export function measuresToRework(report, measures) {
+  const faults = new Map();
+  const count = (time) => {
+    let number = 0;
+    while (number < measures.length && measures[number] <= time + 1e-3) number++;
+    const measure = Math.max(1, number);
+    faults.set(measure, (faults.get(measure) ?? 0) + 1);
+  };
+  for (const verdict of report.verdicts) if (!verdict.correct) count(verdict.note.time);
+  for (const note of report.extras) count(note.time);
+  return [...faults]
+    .map(([measure, errors]) => ({ measure, errors }))
+    .sort((a, b) => b.errors - a.errors || a.measure - b.measure);
 }
 
 // ----------------------------------------------------------------------------
