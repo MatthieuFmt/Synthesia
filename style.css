@@ -504,7 +504,21 @@ body {
 }
 
 /* `[hidden]` doit regagner sur `display` de `.btn`. */
-#practiceCancel[hidden] { display: none; }
+#practiceCancel[hidden],
+#practiceHint[hidden] { display: none; }
+
+/* Pas la classe des autres listes : sur petit écran elles se réduisent à une
+   flèche, alors qu'ici il faut lire le réglage en cours. */
+.practice-veil {
+  height: 32px;
+  padding: 0 6px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: #21262d;
+  color: var(--text);
+  font: inherit;
+  font-size: 12px;
+}
 
 /* Création d'un passage : la barre se réduit à Annuler et à la consigne.
    Les autres commandes reviendraient masquer la phrase à suivre. */
@@ -2651,6 +2665,15 @@ body.force-landscape .song-info { margin-top: 6px; font-size: 12px; }
   font-size: 13px;
   color: var(--muted);
 }
+
+.today-reviews {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.today-reviews[hidden] { display: none; }
+.today-reviews-title { margin: 0; font-size: 14px; font-weight: 600; }
 
 .today-settings {
   align-self: flex-start;

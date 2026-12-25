@@ -16,6 +16,7 @@
 import { planDay } from "./training-coach.js";
 import { createTrainingStore } from "./training-program.js";
 import { sharedProgressStore } from "./progress/store.js";
+import { todayReviews } from "./song-reviews.js";
 
 function el(tag, className, text) {
   const node = document.createElement(tag);
@@ -52,6 +53,15 @@ export function createTodayPanel({ features, onOpen, onSettings, signal }) {
   );
   head.append(heading, el("span", "today-budget", `${plan.dailyMinutes} min`));
   element.appendChild(head);
+
+  // Les anciens passages d'abord, à froid : c'est ce qui dit s'ils tiennent.
+  const reviews = el("div", "today-reviews");
+  reviews.hidden = true;
+  element.appendChild(reviews);
+  todayReviews().then((items) => {
+    if (signal.aborted || items.length === 0) return;
+    renderReviews(reviews, items, onOpen, signal);
+  });
 
   if (plan.blocks.length === 0) {
     element.appendChild(
@@ -120,6 +130,27 @@ function blockMeta(block) {
   if (block.done) return "Fait";
   if (block.started) return `${block.practicedMinutes} / ${block.minutes} min`;
   return `${block.minutes} min`;
+}
+
+function renderReviews(box, items, onOpen, signal) {
+  box.appendChild(el("h3", "today-reviews-title", "À rejouer de mémoire, avant de commencer"));
+  for (const item of items) {
+    const button = el("button", "today-item-btn");
+    button.type = "button";
+    const text = el("span", "today-item-text");
+    text.append(
+      el("span", "today-item-title", item.title),
+      el("span", "today-item-slot", item.songTitle)
+    );
+    button.append(text);
+    button.addEventListener(
+      "click",
+      () => onOpen("song", { songFile: item.songFile, reviewSection: item.sectionId }),
+      { signal }
+    );
+    box.appendChild(button);
+  }
+  box.hidden = false;
 }
 
 function renderBlock(block, position, titles, onOpen, signal) {

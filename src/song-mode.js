@@ -45,15 +45,29 @@ import {
   isMastered,
   isWorkedHand,
   judgedWindowSeconds,
+  LENIENT_TOLERANCE,
   measuresToRework,
   MIN_SECTION_SECONDS,
   nextGroupIndex,
+  playableNotes,
   sectionStore,
+  dayKey,
   songIdFromTitle,
   suggestTempo,
   TEMPO_STEP_PERCENT,
   WHOLE_SONG_ID,
 } from "./song-practice.js";
+import {
+  daysBetween,
+  evaluateFreeRun,
+  hiddenNotes,
+  isFromMemory,
+  VEIL_BLACK,
+  VEIL_FIRST,
+  VEIL_NONE,
+} from "./song-memory.js";
+import { todayReviews } from "./song-reviews.js";
+import { switchTo } from "./navigation.js";
 import {
   entriesOfKind,
   indexOfFile,
@@ -91,6 +105,15 @@ const DRAFT_TAP_SLOP_PX = 18;
 const NOTE_TAP_SLACK_PX = 16;
 // Le trait de début reste au-dessus du clavier, distinct de la ligne de lecture.
 const DRAFT_LEAD_PX = 36;
+// Essai de mémoire : fin d'elle-même un peu après la dernière note, ou après un
+// long silence — on est bloqué, ou on a renoncé.
+// Au tempo de ses mains, on ne tombe jamais pile sur 100 % : ceci suffit.
+const FREE_TEMPO_PERCENT = 90;
+const FREE_END_MS = 1500;
+const FREE_SILENCE_MS = 8000;
+// Deux mains ne tombent jamais tout à fait ensemble : ce qui est écrit à moins
+// de 80 ms compte comme un seul accord quand seul l'ordre des notes est jugé.
+const FREE_CHORD_SECONDS = 0.08;
 const ACCOMPANY_ALPHA = 0.28;   // opacité de la main non travaillée
 
 const COLORS = {
@@ -153,6 +176,7 @@ function createSession() {
     // par le fichier éventuellement demandé, jamais changée ensuite.
     libraryKind: "song",
     requestedFile: null,
+    requestedReview: null, // passage à réviser dès l'ouverture
 
     currentTime: 0,    // position de lecture, en secondes (source de vérité)
     isPlaying: false,
@@ -212,9 +236,14 @@ function createPracticeState() {
     lastTransportTime: 0,
 
     // Test : le passage joué d'un trait, sans que le rouleau attende.
-    test: null,          // { started, played, expected, endTime } | null
+    test: null,          // { started, free, played, expected, endTime } | null
     report: null,        // panneau de bilan affiché (élément DOM) | null
     cleanRuns: 0,        // tests réussis de la séance, pour le journal
+    veil: VEIL_NONE,     // notes effacées par étapes (song-memory.js)
+    hidden: new Uint8Array(0), // un drapeau par note du morceau
+    hints: 0,            // indices demandés pendant le tour en cours
+    lastHints: null,     // ceux du tour précédent
+    reviewing: false,    // essai lancé par les révisions du jour
     flawedStreak: 0,     // tests ratés d'affilée : au 2e, on propose de ralentir
   };
 }
@@ -740,10 +769,12 @@ function draw() {
       latestVisibleStart,
       noteStart
     );
-    drawMeasureLines(w, h);
+    // Écran noir : ni notes, ni mesures, ni bornes. Rien à suivre.
+    const veil = activeVeil();
+    if (veil !== VEIL_BLACK) drawMeasureLines(w, h);
     drawNotes(firstVisibleNote, afterLastVisibleNote);
-    drawPedalCues(w);
-    drawPracticeSection(w, h);
+    if (!isFromMemory(veil)) drawPedalCues(w);
+    if (veil !== VEIL_BLACK) drawPracticeSection(w, h);
     ctx.restore();
   }
 
@@ -832,8 +863,10 @@ function drawNotes(first, afterLast) {
   const practice = state.practice;
   const separateHands = practice.enabled && practice.hand !== "both";
   const waiting = practice.enabled && practice.waiting;
+  const veiled = activeVeil() !== VEIL_NONE;
 
   for (let index = first; index < afterLast; index++) {
+    if (veiled && practice.hidden[index]) continue;
     const n = state.song.notes[index];
     const yBottom = timeToScreenY(n.time);
     const yTop = timeToScreenY(n.endTime);
@@ -1063,7 +1096,10 @@ function computeActiveKeys() {
   );
   const afterLast = upperBound(state.song.notes, now, noteStart);
   const practice = state.practice;
+  const veiled = activeVeil() !== VEIL_NONE;
   for (let index = first; index < afterLast; index++) {
+    // Une touche qui s'allume donnerait la note qu'on vient d'effacer.
+    if (veiled && practice.hidden[index]) continue;
     const note = state.song.notes[index];
     if (now > note.endTime) continue;
     // En mode Attente, la touche cherchée ne s'allume pas d'elle-même : ce
@@ -1592,6 +1628,10 @@ function tick(frameTime) {
     }
     practice.lastTransportTime = transportTime;
 
+    if (isFreeTestRunning()) {
+      Tone.Transport.pause(); // plus d'horloge : le tempo est celui des mains
+      return;
+    }
     if (practice.test?.started) {
       // Non bornée par la durée du morceau : la dernière note a droit au même
       // retard que les autres.
@@ -1600,6 +1640,16 @@ function tick(frameTime) {
         return;
       }
     } else if (enterWaitIfDue(transportTime)) return;
+    else if (isFreeTempo() && !practice.test && practice.groups.length > 0) {
+      if (practice.nextGroup < 0 || practice.nextGroup >= practice.groups.length) {
+        // Dernière note jouée : rien à attendre du rouleau, on reprend au début.
+        completeRun();
+        setTime(bounds.startSeconds);
+        beginPracticeRun(bounds.startSeconds);
+        state.animationFrame = requestAnimationFrame(tick);
+        return;
+      }
+    }
   }
 
   const reachedEnd =
@@ -1733,6 +1783,7 @@ function rebuildGates() {
   practice.groups = groupChords(
     expectedNotes(state.song.notes, sectionBounds(), practice.hand)
   );
+  updateHiddenNotes();
   practice.nextGroup = firstGateFrom(state.currentTime);
 }
 
@@ -1747,7 +1798,9 @@ function enterWaitIfDue(transportTime) {
   const index = practice.nextGroup;
   if (index < 0 || index >= practice.groups.length) return false;
   const group = practice.groups[index];
-  if (transportTime < group.time) return false;
+  // De mémoire et sans accompagnement, faire patienter jusqu'au passage du
+  // rouleau n'aurait aucun sens : on va droit à l'accord suivant.
+  if (!isFreeTempo() && transportTime < group.time) return false;
 
   // Ce qui vient d'être joué un peu en avance compte pour cet accord. S'il est
   // complet, le rouleau ne s'arrête pas du tout.
@@ -1806,6 +1859,7 @@ function leaveWait({ resume = true } = {}) {
 // `tick()` en reprogramme une à chaque passage.
 function resumeFrozenPlayback() {
   if (!state.isPlaying || state.animationFrame !== null) return;
+  if (isFreeTestRunning()) return; // le rouleau reste immobile jusqu'au bilan
   const practice = state.practice;
   Tone.Transport.seconds = state.currentTime / state.speed;
   Tone.Transport.start();
@@ -1820,6 +1874,11 @@ function notePlayed(midi, timestamp = performance.now()) {
   const practice = state.practice;
   if (!practice.enabled) return;
 
+  if (isFreeTestRunning()) {
+    practice.test.played.push({ midi, time: timestamp / 1000 });
+    scheduleFreeEnd();
+    return;
+  }
   if (practice.test?.started) {
     const lateness = Math.max(0, performance.now() - timestamp) / 1000;
     practice.test.played.push({
@@ -1842,12 +1901,64 @@ function notePlayed(midi, timestamp = performance.now()) {
   }
 
   practice.waiting.fails++;
-  if (practice.waiting.fails >= HELP_AFTER_FAILS) {
-    for (const expected of practice.waiting.remaining) {
-      practice.hintKeys.add(expected);
-    }
-  }
+  if (practice.waiting.fails >= HELP_AFTER_FAILS) showHint();
   flashWrongKey(midi);
+}
+
+// ----------------------------------------------------------------------------
+//  Notes effacées par étapes (`song-memory.js`)
+// ----------------------------------------------------------------------------
+
+// Le voile se lève pour viser une note et pour lire un bilan : on doit alors
+// voir où l'on s'est trompé.
+function activeVeil() {
+  const practice = state.practice;
+  return practice.enabled && !isRollHeld(practice) ? practice.veil : VEIL_NONE;
+}
+
+// Plus rien à voir, et pas d'autre main à écouter : personne ne donne le tempo.
+function isFreeTempo() {
+  const practice = state.practice;
+  return practice.enabled && practice.hand === "both" && isFromMemory(practice.veil);
+}
+
+function isFreeTestRunning() {
+  const { test } = state.practice;
+  return Boolean(test?.free && test.started);
+}
+
+function updateHiddenNotes() {
+  const practice = state.practice;
+  if (!state.song) return;
+  practice.hidden = hiddenNotes(state.song.notes, {
+    veil: practice.veil,
+    ...sectionBounds(),
+    firstTime: practice.groups[0]?.time ?? 0,
+    measures: state.song.measures,
+  });
+}
+
+function setVeil(veil) {
+  state.practice.veil = veil;
+  state.practice.lastHints = null;
+  restartSection(); // on repart du début : le passage change de règle
+  updateHiddenNotes();
+  renderPracticeBar();
+  drawImmediately();
+}
+
+// Montre les touches attendues. Notes effacées, chaque indice est compté : c'est
+// ce qui dit si le passage est vraiment su.
+function showHint() {
+  const practice = state.practice;
+  if (!practice.waiting) return;
+  const alreadyShown = practice.hintKeys.size > 0;
+  for (const midi of practice.waiting.remaining) practice.hintKeys.add(midi);
+  if (!alreadyShown && practice.veil !== VEIL_NONE) {
+    practice.hints++;
+    renderPracticeStatus();
+  }
+  scheduleDraw();
 }
 
 // Une note anticipée ne sert qu'une fois : jouée pour cet accord, elle n'ouvre
@@ -1881,6 +1992,8 @@ function completeRun() {
   if (!practice.enabled || !state.song) return;
   practice.notice = null;
   practice.repetitions++;
+  practice.lastHints = practice.veil === VEIL_NONE ? null : practice.hints;
+  practice.hints = 0;
   // La porte attend la bonne note : un tour n'est pas une exécution jugée,
   // seulement une répétition.
   recordRunEvent();
@@ -1902,6 +2015,10 @@ function isRollHeld(practice) {
 
 function toggleTest() {
   const practice = state.practice;
+  if (isFreeTestRunning()) {
+    finishTest(); // ici le bouton dit « Terminer »
+    return;
+  }
   if (practice.test) {
     cancelTest();
     restartSection();
@@ -1935,6 +2052,8 @@ function startTest() {
   practice.recentNotes.clear();
   practice.test = {
     started: false,
+    free: isFreeTempo(),
+    timer: null,
     played: [],
     expected,
     endTime:
@@ -1952,27 +2071,72 @@ function startJudging(group) {
   const test = state.practice.test;
   if (!test || test.started) return;
   test.started = true;
+  const now = performance.now() / 1000;
   for (const note of group.notes) {
-    test.played.push({ midi: note.midi, time: note.time });
+    test.played.push({ midi: note.midi, time: test.free ? now : note.time });
   }
+  if (test.free) scheduleFreeEnd();
+  renderPracticeBar();
+}
+
+// Un essai de mémoire n'a pas d'horloge pour dire qu'il est fini. La dernière
+// note le dit, si l'on a joué à peu près tout le passage : le même accord peut
+// revenir plus tôt. Sinon c'est le silence.
+function scheduleFreeEnd() {
+  const session = state;
+  const { test } = session.practice;
+  const { expected, played } = test;
+  const lastTime = expected[expected.length - 1].time;
+  const ending = expected
+    .filter((note) => lastTime - note.time <= FREE_CHORD_SECONDS)
+    .map((note) => note.midi);
+  const recent = played.slice(-(ending.length + 2)).map((note) => note.midi);
+  const atEnd =
+    played.length >= expected.length * 0.8 &&
+    ending.every((midi) => recent.includes(midi));
+
+  let longestGap = 0;
+  for (let index = 1; index < expected.length; index++) {
+    longestGap = Math.max(longestGap, expected[index].time - expected[index - 1].time);
+  }
+  clearTimeout(test.timer);
+  test.timer = setTimeout(
+    () => {
+      if (session.stopped || session.practice.test !== test) return;
+      finishTest();
+    },
+    atEnd ? FREE_END_MS : Math.max(FREE_SILENCE_MS, longestGap * 2000)
+  );
 }
 
 // Abandon sans bilan. Le Travail ordinaire reprend là où en est le rouleau.
 function cancelTest() {
   const practice = state.practice;
   if (!practice.test) return;
+  clearTimeout(practice.test.timer);
   practice.test = null;
   applyLoopPoints();
   practice.nextGroup = firstGateFrom(state.currentTime);
+  resumeFrozenPlayback(); // un essai de mémoire avait arrêté l'horloge
   renderPracticeBar();
 }
 
 function finishTest() {
   const practice = state.practice;
-  const { expected, played } = practice.test;
+  const { expected, played, free, timer } = practice.test;
+  clearTimeout(timer);
   const whole = activeSection() === null;
-  const percent = tempoPercent();
-  const result = evaluateRun(expected, played, state.song.meta.bpm, { whole });
+  const fromMemory = isFromMemory(practice.veil);
+  const result = free
+    ? evaluateFreeRun(
+        groupChords(playableNotes(expected, FREE_CHORD_SECONDS), FREE_CHORD_SECONDS),
+        played,
+        LENIENT_TOLERANCE
+      )
+    : evaluateRun(expected, played, state.song.meta.bpm, {
+        lenient: whole || fromMemory,
+      });
+  const percent = free ? result.tempoPercent ?? 0 : tempoPercent();
   const measures = measuresToRework(result, state.song.measures);
 
   practice.test = null;
@@ -1998,28 +2162,40 @@ function finishTest() {
       correct: result.correct,
       extras: result.extras.length,
       measures: measures.slice(0, 8).map((entry) => entry.measure),
+      veil: practice.veil,
     },
   });
 
   // Une main seule se teste, mais ne valide pas le passage : le savoir, c'est
   // le jouer à deux mains.
   let entry = null;
+  let review = null;
   if (practice.hand === "both") {
     entry = sectionStore.recordRun(
       practice.songId,
       practice.sectionId ?? WHOLE_SONG_ID,
       {
         outcome: result.outcome,
-        tempoPercent: percent,
+        tempoPercent: free && percent >= FREE_TEMPO_PERCENT && percent < 100 ? 100 : percent,
         whole: { endSeconds: songDuration() },
       }
     );
+    if (fromMemory) {
+      review = sectionStore.recordReview(
+        practice.songId,
+        practice.sectionId ?? WHOLE_SONG_ID,
+        result.outcome === "clean"
+      );
+    }
     practice.sections = sectionStore.list(practice.songId);
   }
 
   // Le panneau est posé avant la pause : c'est lui qui tient le rouleau immobile.
-  practice.report = buildReport({ result, measures, percent, whole, entry });
+  practice.report = buildReport({
+    result, measures, percent, whole, entry, free, fromMemory, review,
+  });
   container.appendChild(practice.report);
+  if (practice.reviewing) offerNextReview(practice.report);
   pause({ refresh: false });
   applyLoopPoints();
   setTime(firstFaultTime(result) ?? sectionBounds().startSeconds);
@@ -2042,7 +2218,9 @@ function closeReport() {
 
 const MAX_LISTED_MEASURES = 5;
 
-function buildReport({ result, measures, percent, whole, entry }) {
+function buildReport({
+  result, measures, percent, whole, entry, free, fromMemory, review,
+}) {
   const practice = state.practice;
   const clean = result.outcome === "clean";
   const panel = document.createElement("section");
@@ -2058,14 +2236,18 @@ function buildReport({ result, measures, percent, whole, entry }) {
   };
 
   const what = whole ? "Morceau" : "Passage";
-  line("practice-report-title", clean ? `${what} réussi ✓` : `${what} à retravailler`);
+  line("practice-report-title", clean
+    ? `${what} réussi${fromMemory ? " de mémoire" : ""} ✓`
+    : `${what} à retravailler`);
 
   const extras = result.extras.length;
   line(
     "practice-report-score",
     `${result.correct} ${result.correct > 1 ? "notes justes" : "note juste"} sur ${result.total}` +
       (extras ? ` · ${extras} en trop` : "") +
-      ` · tempo ${percent} %`
+      (free
+        ? percent ? ` · tempo moyen ${percent} %, rythme non jugé` : ""
+        : ` · tempo ${percent} %`)
   );
 
   if (measures.length) {
@@ -2082,8 +2264,15 @@ function buildReport({ result, measures, percent, whole, entry }) {
     );
   }
 
-  const next = masteryHint({ clean, percent, whole, entry });
+  const next = masteryHint({ clean, percent, whole, entry, free });
   if (next) line("practice-report-next", next);
+  if (review) {
+    const days = daysBetween(dayKey(Date.now()), review.due);
+    line(
+      "practice-report-next",
+      days <= 1 ? "À revoir demain." : `À revoir dans ${days} jours.`
+    );
+  }
 
   const actions = document.createElement("div");
   actions.className = "practice-report-actions";
@@ -2096,12 +2285,18 @@ function buildReport({ result, measures, percent, whole, entry }) {
     actions.appendChild(node);
   };
 
-  const tempo = suggestTempo({
-    tempoPercent: percent,
-    outcome: result.outcome,
-    targetPercent: entry?.targetTempoPercent ?? 100,
-    flawedStreak: practice.flawedStreak,
-  });
+  // Une seule marche à la fois : le tempo d'abord, puis une aide de moins. Un
+  // essai de mémoire n'a pas de tempo imposé, donc rien à y régler.
+  const tempo = free
+    ? null
+    : suggestTempo({
+        tempoPercent: percent,
+        outcome: result.outcome,
+        targetPercent: entry?.targetTempoPercent ?? 100,
+        flawedStreak: practice.flawedStreak,
+      });
+  const hideMore = clean && !tempo && practice.veil < VEIL_BLACK && !practice.reviewing;
+  const showMore = !clean && practice.veil > VEIL_NONE && practice.flawedStreak >= 2;
   if (tempo) {
     button(`Refaire à ${tempo.percent} %`, true, () => {
       practice.flawedStreak = 0;
@@ -2109,7 +2304,14 @@ function buildReport({ result, measures, percent, whole, entry }) {
       startTest();
     });
   }
-  button("Refaire", !tempo, startTest);
+  if (hideMore || showMore) {
+    button(hideMore ? "Cacher plus de notes" : "Montrer plus de notes", !tempo, () => {
+      setVeil(practice.veil + (hideMore ? 1 : -1));
+      practice.flawedStreak = 0;
+      startTest();
+    });
+  }
+  button("Refaire", !tempo && !hideMore && !showMore, startTest);
   button("Retour au travail", false, () => {
     closeReport();
     restartSection();
@@ -2120,16 +2322,64 @@ function buildReport({ result, measures, percent, whole, entry }) {
   return panel;
 }
 
+// ----------------------------------------------------------------------------
+//  Révisions du jour : un essai de mémoire, sans tour de chauffe
+//
+//  La première note reste visible : elle dit quel passage est demandé, et rien
+//  de plus.
+// ----------------------------------------------------------------------------
+function startReview(sectionId) {
+  const practice = state.practice;
+  const wanted = sectionId === WHOLE_SONG_ID ? null : sectionId;
+  if (wanted && !practice.sections.some((section) => section.id === wanted)) return;
+  setPracticeEnabled(true);
+  setPracticeHand("both");
+  setActiveSection(wanted);
+  practice.veil = VEIL_FIRST;
+  practice.reviewing = true;
+  startTest();
+}
+
+async function offerNextReview(panel) {
+  const session = state;
+  const [next] = await todayReviews();
+  // Le bilan a pu être refermé pendant la lecture du catalogue.
+  if (session.stopped || session.practice.report !== panel) return;
+  if (!next) {
+    const done = document.createElement("p");
+    done.className = "practice-report-next";
+    done.textContent = "Révisions du jour terminées ✓";
+    panel.insertBefore(done, panel.lastElementChild);
+    return;
+  }
+  const button = document.createElement("button");
+  button.type = "button";
+  button.className = "btn practice-report-primary";
+  button.textContent = "Révision suivante";
+  button.addEventListener(
+    "click",
+    () => {
+      if (next.songId === session.practice.songId) startReview(next.sectionId);
+      else switchTo("song", { songFile: next.songFile, reviewSection: next.sectionId });
+    },
+    { signal: listeners.signal }
+  );
+  const actions = panel.lastElementChild;
+  for (const other of actions.children) other.classList.remove("practice-report-primary");
+  actions.prepend(button);
+}
+
 // Ce qui manque encore pour que le passage soit acquis, en une phrase.
-function masteryHint({ clean, percent, whole, entry }) {
+function masteryHint({ clean, percent, whole, entry, free }) {
   const practice = state.practice;
   if (practice.hand !== "both") {
     return clean ? "Une main seule : à refaire à deux mains pour valider." : null;
   }
   if (sectionStore.learned(practice.songId)) return "Morceau appris ✓";
   if (!clean || !entry) return null;
-  if (percent < entry.targetTempoPercent) {
-    return `Il compte comme acquis à partir de ${entry.targetTempoPercent} % du tempo.`;
+  const target = free ? FREE_TEMPO_PERCENT : entry.targetTempoPercent;
+  if (percent < target) {
+    return `Il compte comme acquis à partir de ${target} % du tempo.`;
   }
   if (whole) {
     return practice.sections.length
@@ -2254,6 +2504,7 @@ function setPracticeHand(hand) {
   cancelTest();
   closeReport();
   practice.flawedStreak = 0;
+  practice.reviewing = false;
   practice.hand = hand;
   practice.notice = null;
   leaveWait({ resume: false });
@@ -2277,6 +2528,7 @@ function restartSection() {
   cancelTest();
   closeReport();
   practice.recentNotes.clear();
+  practice.hints = 0;
   practice.notice = null;
   const start = sectionBounds().startSeconds;
   // Le gel de l'attente avait mis le Transport en pause : il faut le relancer
@@ -2306,6 +2558,8 @@ function restartSection() {
 // morceau, ou boucle relancée.
 function resetPracticeCounters() {
   state.practice.repetitions = 0;
+  state.practice.lastHints = null;
+  state.practice.hints = 0;
   state.practice.cleanRuns = 0;
   state.practice.flawedStreak = 0;
 }
@@ -2316,6 +2570,7 @@ function setActiveSection(sectionId) {
   closeReport();
   practice.notice = null;
   practice.sectionId = sectionId || null;
+  practice.reviewing = false;
   resetPracticeCounters();
   leaveWait({ resume: false });
 
@@ -2604,7 +2859,11 @@ function renderPracticeBar() {
   const test = byId("practiceTest");
   if (test) {
     const running = practice.test !== null;
-    const label = running
+    const finishing = isFreeTestRunning();
+    test.textContent = finishing ? "Terminer" : "Test";
+    const label = finishing
+      ? "Terminer et voir le bilan"
+      : running
       ? "Arrêter le test"
       : hasSection
       ? "Tester le passage : le rouleau n'attend plus"
@@ -2614,6 +2873,14 @@ function renderPracticeBar() {
     test.setAttribute("aria-label", label);
     test.disabled = Boolean(practice.draft);
   }
+
+  const veil = byId("practiceVeil");
+  if (veil) {
+    veil.value = String(practice.veil);
+    veil.disabled = Boolean(practice.draft);
+  }
+  const hint = byId("practiceHint");
+  if (hint) hint.hidden = practice.veil === VEIL_NONE || practice.test !== null;
 
   // Le « + » n'ouvre pas un passage au même endroit selon qu'il y en a déjà :
   // le bouton doit le dire avant qu'on clique.
@@ -2654,14 +2921,26 @@ function renderPracticeStatus() {
     return;
   }
   if (practice.test) {
-    text.textContent = practice.test.started
-      ? "Test en cours : continue, même après une erreur"
-      : "Test : joue la première note, le rouleau n'attendra plus";
+    const name = activeSection()?.title ?? "Morceau entier";
+    if (practice.test.free) {
+      text.textContent = practice.test.started
+        ? "De mémoire, à ton tempo. Bloqué ? Appuie sur Terminer"
+        : `${name}, de mémoire : joue la première note`;
+    } else {
+      text.textContent = practice.test.started
+        ? "Test en cours : continue, même après une erreur"
+        : "Test : joue la première note, le rouleau n'attendra plus";
+    }
     syncCanvasSize();
     return;
   }
+  const hintCount = (count) =>
+    count === 0 ? "aucun indice" : count === 1 ? "1 indice" : `${count} indices`;
   if (!isLooping()) {
-    text.textContent = practice.waiting ? "en attente de la note…" : "";
+    text.textContent = [
+      practice.hints ? hintCount(practice.hints) : "",
+      practice.waiting ? "en attente de la note…" : "",
+    ].filter(Boolean).join(" · ");
     syncCanvasSize();
     return;
   }
@@ -2675,6 +2954,10 @@ function renderPracticeStatus() {
   parts.push(
     practice.repetitions === 1 ? "1 tour" : `${practice.repetitions} tours`
   );
+  if (practice.hints) parts.push(hintCount(practice.hints));
+  else if (practice.lastHints !== null) {
+    parts.push(`tour précédent : ${hintCount(practice.lastHints)}`);
+  }
   if (entry?.bestCleanTempoPercent) {
     parts.push(`record ${entry.bestCleanTempoPercent} %`);
   }
@@ -2690,7 +2973,10 @@ function renderPracticeStatus() {
 function loadSectionsForSong(title) {
   const practice = state.practice;
   practice.draft = null;
+  clearTimeout(practice.test?.timer);
   practice.test = null;
+  practice.veil = VEIL_NONE; // un morceau qu'on découvre se montre en entier
+  practice.reviewing = false;
   closeReport();
   practice.notice = null;
   practice.songId = songIdFromTitle(title);
@@ -2732,6 +3018,11 @@ function attachPracticeControls(signal) {
 
   on("practiceRestart", "click", restartSection);
   on("practiceTest", "click", toggleTest);
+  on("practiceHint", "click", showHint);
+  on("practiceVeil", "change", (e) => {
+    setVeil(Number(e.target.value));
+    ensurePracticePlaying();
+  });
 }
 
 // ----------------------------------------------------------------------------
@@ -3155,6 +3446,7 @@ function start(host, options) {
   container = host;
   state = createSession();
   state.requestedFile = options?.songFile ?? null;
+  state.requestedReview = options?.reviewSection ?? null;
   listeners = new AbortController();
 
   // Les contrôles propres au mode vivent dans index.html, séparés de la barre
@@ -3368,7 +3660,8 @@ async function loadInitialSong() {
 
   // Le sous-mode Travail est restauré en dernier : ses passages n'existent
   // qu'une fois le morceau chargé (resetForNewSong les a relus).
-  restorePracticeSettings(saved?.practice);
+  if (session.requestedReview) startReview(session.requestedReview);
+  else restorePracticeSettings(saved?.practice);
 
   startAutoSave();
 }

@@ -223,7 +223,7 @@ function showHome() {
     features: availableFeatures().filter(
       (feature) => feature.id !== "training" && feature.id !== "progress"
     ),
-    onOpen: (featureId) => switchTo(featureId),
+    onOpen: (featureId, options) => switchTo(featureId, options),
     onSettings: () => switchTo("training"),
     signal: homeListeners.signal,
   });
