@@ -47,6 +47,10 @@ src/song-practice.js        # règles du Travail, sans DOM : passages, accords a
                             # jugement d'un Test, tempo, maîtrise, persistance.
                             # Seul un Test (rouleau sans attente) peut valider un
                             # passage : un tour en Attente finit toujours juste
+src/song-memory.js          # notes effacées par étapes, essai de mémoire jugé sur
+                            # l'ordre des notes, révisions espacées (sans DOM)
+src/song-reviews.js         # PARTAGÉ : passages à revoir aujourd'hui, pour
+                            # l'accueil et le mode Morceau (sans DOM)
 src/note-reading-engine.js  # groupes de notes par niveau et par main, clés (sans DOM)
 src/fluency-mode.js         # mode Lecture de notes : une ou deux portées défilantes
                             # en Canvas, trois vitesses

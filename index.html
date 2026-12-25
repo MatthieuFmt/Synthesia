@@ -175,6 +175,19 @@
           </div>
 
           <div class="practice-group">
+            <!-- Apprendre par cœur : les notes s'effacent par étapes. -->
+            <select id="practiceVeil" class="practice-veil" aria-label="Notes visibles"
+              title="Notes visibles">
+              <option value="0">Toutes les notes</option>
+              <option value="1">1 mesure sur 2</option>
+              <option value="2">1re note seule</option>
+              <option value="3">Écran noir</option>
+            </select>
+            <button id="practiceHint" class="btn practice-btn" type="button" hidden
+              title="Montrer la touche attendue">Indice</button>
+          </div>
+
+          <div class="practice-group">
             <!-- Reprendre le tour en cours sans attendre la fin de la boucle :
                  une fausse note en milieu de passage se rattrape tout de suite. -->
             <button id="practiceRestart" class="btn practice-btn" type="button"

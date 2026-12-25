@@ -23,6 +23,7 @@
 
 import { stepsToRework, validateRepetition } from "./exercises/validate-run.js";
 import { CLEAR_FRACTION } from "./rhythm/timing.js";
+import { isDue, nextReview, sanitizeReview } from "./song-memory.js";
 
 // « Les notes à revoir » du bilan d'un passage (plan/06 § 13, étape E) : ce sont
 // les pas les plus souvent ratés, exactement la même question que « les
@@ -76,7 +77,9 @@ const MAX_JUDGED_BEAT_SECONDS = 1;
 // Un passage est propre sans aucune faute. Le morceau entier compte souvent
 // plus de mille notes : exiger zéro faute le rendrait inaccessible, on tolère
 // donc cette part de notes manquées, et autant de notes en trop.
-export const WHOLE_SONG_TOLERANCE = 0.05;
+// Même indulgence pour un essai de mémoire : une hésitation du doigt ne veut
+// pas dire que le passage est oublié.
+export const LENIENT_TOLERANCE = 0.05;
 
 export const MASTERY_MIN_CLEAN_RUNS = 2;
 export const MASTERY_MIN_DAYS = 2;
@@ -212,7 +215,7 @@ export function playableNotes(expected, tolerance = CHORD_TOLERANCE_SECONDS) {
   });
 }
 
-export function evaluateRun(expected, played, bpm, { whole = false } = {}) {
+export function evaluateRun(expected, played, bpm, { lenient = false } = {}) {
   const notes = playableNotes(expected);
   const report = validateRepetition(notes, played, judgedBeatSeconds(bpm));
 
@@ -221,7 +224,7 @@ export function evaluateRun(expected, played, bpm, { whole = false } = {}) {
   const lastTime = notes.length ? notes[notes.length - 1].time : 0;
   const extras = report.extras.filter((note) => note.time <= lastTime);
 
-  const allowed = whole ? Math.floor(notes.length * WHOLE_SONG_TOLERANCE) : 0;
+  const allowed = lenient ? Math.floor(notes.length * LENIENT_TOLERANCE) : 0;
   const outcome =
     notes.length > 0 && report.missed <= allowed && extras.length <= allowed
       ? "clean"
@@ -335,6 +338,7 @@ function emptyEntry(id, title, startSeconds, endSeconds, targetTempoPercent) {
     targetTempoPercent,
     bestCleanTempoPercent: null,
     cleanRunsByDate: {},
+    review: null, // révisions espacées, dès la première réussite de mémoire
   };
 }
 
@@ -393,6 +397,7 @@ function sanitizeSection(raw, songId) {
   entry.songId = songId;
   entry.bestCleanTempoPercent = finiteTempo(raw.bestCleanTempoPercent, null);
   entry.cleanRunsByDate = cleanRunsOf(raw.cleanRunsByDate);
+  entry.review = sanitizeReview(raw.review);
   return entry;
 }
 
@@ -412,6 +417,7 @@ function sanitizeWhole(raw, songId) {
   entry.songId = songId;
   entry.bestCleanTempoPercent = finiteTempo(raw.bestCleanTempoPercent, null);
   entry.cleanRunsByDate = cleanRunsOf(raw.cleanRunsByDate);
+  entry.review = sanitizeReview(raw.review);
   return entry;
 }
 
@@ -551,6 +557,39 @@ export function createSectionStore({
       }
       save();
       return entry;
+    },
+
+    // Résultat d'un essai de mémoire : rend la révision à venir, ou `null` tant
+    // que le passage n'a jamais été su par cœur.
+    recordReview(songId, sectionId, clean) {
+      const entry = this.get(songId, sectionId);
+      if (!entry) return null;
+      entry.review = nextReview(entry.review ?? null, clean, dayKey(now()));
+      save();
+      return entry.review;
+    },
+
+    // Tous morceaux confondus : ce qui est à revoir, le plus en retard d'abord,
+    // et combien de révisions ont déjà été faites aujourd'hui.
+    reviews() {
+      const today = dayKey(now());
+      const due = [];
+      let doneToday = 0;
+      for (const [songId, song] of Object.entries(songs)) {
+        for (const entry of [...(song?.sections ?? []), song?.whole]) {
+          if (!entry?.review) continue;
+          if (entry.review.last === today) doneToday++;
+          if (!isDue(entry.review, today)) continue;
+          due.push({
+            songId,
+            sectionId: entry.id,
+            title: entry.title,
+            due: entry.review.due,
+          });
+        }
+      }
+      due.sort((a, b) => (a.due < b.due ? -1 : a.due > b.due ? 1 : 0));
+      return { due, doneToday };
     },
 
     learned(songId) {
